@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
+import { validateRegistration, type RegistrationInput } from "@/lib/registration";
 
 function createServerPublishableClient() {
   const url = process.env["SUPABASE_URL"]!;
@@ -113,7 +114,10 @@ export const setupInitialAdmin = createServerFn({ method: "POST" })
     }
 
     const email = data.email.trim().toLowerCase();
-    const username = data.username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+    const username = data.username
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, "");
     const fullName = data.fullName.trim();
     const password = data.password;
 
@@ -135,15 +139,81 @@ export const setupInitialAdmin = createServerFn({ method: "POST" })
       return { ok: false as const, error: error?.message ?? "Gagal membuat akun administrator." };
     }
 
-    await supabaseAdmin
-      .from("user_roles")
-      .update({ role: "admin" })
-      .eq("user_id", created.user.id);
+    await supabaseAdmin.from("user_roles").update({ role: "admin" }).eq("user_id", created.user.id);
 
     await supabaseAdmin.from("activity_logs").insert({
       user_id: created.user.id,
       action: "Inisialisasi Admin",
       detail: "Akun Administrator awal berhasil dibuat",
+    });
+
+    return { ok: true as const };
+  });
+
+/**
+ * Pendaftaran mandiri untuk siswa. Peran tidak pernah diterima dari klien:
+ * akun baru selalu dibuat sebagai "siswa" oleh trigger database dan dipaksa
+ * ulang di sini bila trigger tidak tersedia.
+ */
+export const registerStudentAccount = createServerFn({ method: "POST" })
+  .inputValidator((input: RegistrationInput) => input)
+  .handler(async ({ data }) => {
+    const validated = validateRegistration(data);
+    if (!validated.ok) {
+      return { ok: false as const, error: validated.error };
+    }
+
+    const { fullName, username, kelas, email, password } = validated.value;
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
+    const [{ data: usernameTaken }, { data: emailTaken }] = await Promise.all([
+      supabaseAdmin.from("profiles").select("id").eq("username", username).maybeSingle(),
+      supabaseAdmin.from("profiles").select("id").eq("email", email).maybeSingle(),
+    ]);
+
+    if (usernameTaken) {
+      return { ok: false as const, error: "Username sudah digunakan. Pilih username lain." };
+    }
+    if (emailTaken) {
+      return {
+        ok: false as const,
+        error: "Email sudah terdaftar. Gunakan email lain atau masuk dengan akun tersebut.",
+      };
+    }
+
+    const { data: created, error } = await supabaseAdmin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { username, full_name: fullName, kelas },
+    });
+
+    if (error || !created.user) {
+      const message = error?.message ?? "Gagal membuat akun. Silakan coba lagi.";
+      const isDuplicateEmail = /already (registered|exists)|unique constraint|duplicate/i.test(
+        message,
+      );
+      return {
+        ok: false as const,
+        error: isDuplicateEmail
+          ? "Email sudah terdaftar. Gunakan email lain atau masuk dengan akun tersebut."
+          : message,
+      };
+    }
+
+    // Trigger `handle_new_user` sudah melakukan ini; upsert menjamin peran siswa
+    // tetap benar walau trigger belum terpasang di lingkungan tertentu.
+    await supabaseAdmin
+      .from("user_roles")
+      .upsert(
+        { user_id: created.user.id, role: "siswa" },
+        { onConflict: "user_id,role", ignoreDuplicates: true },
+      );
+
+    await supabaseAdmin.from("activity_logs").insert({
+      user_id: created.user.id,
+      action: "Daftar Akun",
+      detail: `Akun siswa @${username} berhasil didaftarkan`,
     });
 
     return { ok: true as const };
